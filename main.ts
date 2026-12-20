@@ -47,6 +47,37 @@ const DISASTER_STOP = -0.1; // sell a position 10% below its average cost
 const BUY_SLIPPAGE_BPS = 400;
 const SELL_SLIPPAGE_BPS = 10_000;
 const MIN_TRADE_FRACTION = 0.002; // ignore dust adjustments under 0.2% of equity
+const EXPOSURE_BASE = 0.85; // exposure when the basket trend is exactly flat
+const EXPOSURE_SLOPE = 12; // exposure added per unit of basket log return
+const MIN_EXPOSURE = 0.2; // floor: never fully out on the trend signal alone
+const MAX_EXPOSURE = 1; // ceiling: never levered, however strong the trend
+
+/**
+ * Fail fast on a misconfigured parameter set instead of trading on it.
+ * Every bound here restates a guardrail the strategy already assumes:
+ * a positive ranking window, a per-symbol cap strictly inside the 25%
+ * weight rule, fractions within [0, 1], and a stop that is actually a loss.
+ */
+function validateParameters(): void {
+  const checks: [boolean, string][] = [
+    [Number.isInteger(LOOKBACK) && LOOKBACK > 0, 'LOOKBACK must be a positive integer'],
+    [Number.isInteger(REBALANCE_EVERY) && REBALANCE_EVERY > 0, 'REBALANCE_EVERY must be a positive integer'],
+    [Number.isInteger(TOP_N) && TOP_N > 0, 'TOP_N must be a positive integer'],
+    [MIN_RETURN >= 0 && MIN_RETURN < 1, 'MIN_RETURN must be a fraction in [0, 1)'],
+    [INITIAL_EXPOSURE > 0 && INITIAL_EXPOSURE <= 1, 'INITIAL_EXPOSURE must be in (0, 1]'],
+    [MAX_WEIGHT > 0 && MAX_WEIGHT < 0.25, 'MAX_WEIGHT must stay under the 25% weight cap'],
+    [DISASTER_STOP < 0 && DISASTER_STOP > -1, 'DISASTER_STOP must be a loss fraction in (-1, 0)'],
+    [BUY_SLIPPAGE_BPS >= 0 && SELL_SLIPPAGE_BPS >= BUY_SLIPPAGE_BPS, 'slippage bounds must be ordered'],
+    [MIN_TRADE_FRACTION >= 0 && MIN_TRADE_FRACTION < MAX_WEIGHT, 'dust threshold must sit below the weight cap'],
+    [MIN_EXPOSURE >= 0 && MIN_EXPOSURE <= EXPOSURE_BASE && EXPOSURE_BASE <= MAX_EXPOSURE && MAX_EXPOSURE <= 1,
+      'exposure floor/base/ceiling must be ordered within [0, 1]'],
+    [EXPOSURE_SLOPE >= 0, 'EXPOSURE_SLOPE must not invert the trend signal'],
+  ];
+  for (const [ok, message] of checks) {
+    if (!ok) throw new Error(`invalid strategy parameter: ${message}`);
+  }
+}
+validateParameters();
 
 /** Latest close of every symbol at every batch, oldest first (null = no bar yet). */
 const closes = new Map<string, (number | null)[]>();
@@ -71,7 +102,10 @@ function trailingReturn(symbol: string, lookback: number): number | null {
   if (series === undefined || series.length <= lookback) return null;
   const now = series[series.length - 1];
   const then = series[series.length - 1 - lookback];
-  if (now === null || now === undefined || then === null || then === undefined || then <= 0) return null;
+  // Both endpoints must be real, positive prices: a zero/negative close is a
+  // data hole, not a -100% return, and must not poison the ranking.
+  if (now === null || now === undefined || then === null || then === undefined) return null;
+  if (!Number.isFinite(now) || !Number.isFinite(then) || now <= 0 || then <= 0) return null;
   return Math.log(now / then);
 }
 
@@ -82,6 +116,9 @@ function positionValue(state: BarsState, symbol: string): bigint {
 }
 
 function sellOrder(state: BarsState, symbol: string, fraction: number): OrderInput | null {
+  // A non-finite or non-positive fraction is a caller bug, not an order:
+  // refuse it here rather than letting BigInt(NaN) throw mid-batch.
+  if (!Number.isFinite(fraction) || fraction <= 0) return null;
   const held = state.positions.get(symbol);
   if (held === undefined || held.qty === 0n) return null;
   const qty = fraction >= 1 ? held.qty : (held.qty * BigInt(Math.round(fraction * 10_000))) / 10_000n;
@@ -100,6 +137,7 @@ function fundBuys(state: BarsState, wanted: Map<string, bigint>, queueRest: bool
   const minNotional = BigInt(state.hello.fees.min_notional_quote_units);
   const stillPending = new Map<string, bigint>();
   for (const [symbol, notional] of wanted) {
+    if (notional <= 0n) continue; // nothing wanted: never queue a non-buy
     const room = state.weightRoom(symbol);
     const target = notional < room ? notional : room;
     const spend = target < cash ? target : cash;
@@ -139,7 +177,7 @@ function rebalance(state: BarsState): OrderInput[] {
   // (the absolute-momentum filter above already parks the bot in cash when
   // no name is rising).
   const basket = scored.reduce((sum, x) => sum + x.ret, 0) / scored.length;
-  const exposure = Math.max(0.2, Math.min(1, 0.85 + 12 * basket));
+  const exposure = Math.max(MIN_EXPOSURE, Math.min(MAX_EXPOSURE, EXPOSURE_BASE + EXPOSURE_SLOPE * basket));
   const perName = want.length === 0 ? 0 : Math.min(MAX_WEIGHT, exposure / want.length);
   const targetEach = (state.equity * BigInt(Math.round(perName * 10_000))) / 10_000n;
   const dust = (state.equity * BigInt(Math.round(MIN_TRADE_FRACTION * 10_000))) / 10_000n;
